@@ -1,0 +1,1 @@
+{"dependencies":{},"exceptionLogging":"STACKDRIVER","runtimeVersion":"V8","timeZone":"America/Mexico_City","webapp":{"access":"ANYONE_ANONYMOUS","executeAs":"USER_DEPLOYING"}}
