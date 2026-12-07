@@ -74,7 +74,12 @@ public class MainActivity extends Activity {
 
     private static final int GOOGLE_AUTH_REQUEST = 1003;
 
+    // Acceso a Mi unidad para crear/actualizar la copia visible.
     private static final String GOOGLE_DRIVE_SCOPE =
+            "https://www.googleapis.com/auth/drive";
+
+    // Acceso separado a la carpeta privada de la aplicación.
+    private static final String GOOGLE_DRIVE_APPDATA_SCOPE =
             "https://www.googleapis.com/auth/drive.appdata";
 
     private static final String GOOGLE_REVOKE_URL =
@@ -529,7 +534,7 @@ intent.setType(mimeType);
         );
 
         /*
-         * Cargamos V45.
+         * Cargamos V46.
          */
         webView.loadUrl(
                 "file:///android_asset/index.html"
@@ -900,6 +905,9 @@ intent.setType(mimeType);
                                             Arrays.asList(
                                                     new Scope(
                                                             GOOGLE_DRIVE_SCOPE
+                                                    ),
+                                                    new Scope(
+                                                            GOOGLE_DRIVE_APPDATA_SCOPE
                                                     )
                                             )
                                     )
