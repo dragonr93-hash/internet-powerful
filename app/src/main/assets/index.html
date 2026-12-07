@@ -223,7 +223,7 @@ header,main{width:100%;max-width:100%}.brand{min-width:0}.nav{min-width:0}.page{
     <button class="btn green" id="googleBackupNow">☁️ Respaldar ahora en Google Drive</button>
     <button class="btn yellow" id="googleRestore">📥 Restaurar desde Google Drive</button>
   </div>
-  <div class="google-note">💡 La copia se guarda en el espacio privado de datos de la aplicación de Google Drive. No aparece como un archivo normal en tu carpeta principal de Drive; la app es quien la administra. Para usar esta función primero hay que configurar un Client ID de Google para la aplicación.</div>
+  <div class="google-note">💡 Se conservan dos copias: una privada de la aplicación y otra visible en Mi unidad, dentro de la carpeta “Internet Powerful”. La copia visible se actualiza sobrescribiendo el mismo archivo. Para usar esta función primero hay que configurar y autorizar Google Drive.</div>
   <div class="tools">
     <button class="btn blue" id="backup">⬇️ Descargar copia manual</button>
     <label class="btn">♻️ Restaurar archivo JSON<input id="restore" type="file" accept=".json" hidden></label>
@@ -820,8 +820,8 @@ $('savePrefs').onclick=()=>{prefs={month:$('prefMonth').value,extra:$('prefExtra
 /* V30 — Google Drive + respaldo automático */
 const GOOGLE_KEY='internetPowerfulGoogleBackupV1';
 const GOOGLE_FILE_NAME='internet-powerful-backup.json';
-const GOOGLE_SCOPE='https://www.googleapis.com/auth/drive.appdata';
-let googleCfg={clientId:'',auto:false,fileId:'',lastBackup:''};
+const GOOGLE_SCOPE='https://www.googleapis.com/auth/drive';
+let googleCfg={clientId:'',auto:true,fileId:'',driveFolderId:'',driveFileId:'',lastBackup:''};
 let googleToken='',googleTokenClient=null,googleTokenWaiters=[];
 let googleBackupTimer=null,googleBusy=false;
 
@@ -829,6 +829,7 @@ function loadGoogleCfg(){
   try{
     const x=JSON.parse(localStorage.getItem(GOOGLE_KEY)||'null');
     if(x)googleCfg={...googleCfg,...x};
+    googleCfg.auto=true;
   }catch(e){}
 }
 function saveGoogleCfg(){localStorage.setItem(GOOGLE_KEY,JSON.stringify(googleCfg))}
@@ -929,7 +930,7 @@ async function getImagesForBackup(){
   catch(e){console.warn('No se pudieron incluir las imágenes en el respaldo.',e);return []}
 }
 async function backupPayload(){
-  return {app:'Internet Powerful',version:45,createdAt:new Date().toISOString(),data:db,images:await getImagesForBackup()};
+  return {app:'Internet Powerful',version:46,createdAt:new Date().toISOString(),data:db,images:await getImagesForBackup()};
 }
 async function restoreImagesFromBackup(images){
   const d=await openWaDb(),list=Array.isArray(images)?images:[];
@@ -942,9 +943,50 @@ async function restoreImagesFromBackup(images){
 async function findGoogleBackup(){
   const q=encodeURIComponent(`name='${GOOGLE_FILE_NAME}' and trashed=false`);
   const res=await googleFetch(`https://www.googleapis.com/drive/v3/files?spaces=appDataFolder&q=${q}&pageSize=10&fields=files(id,name,modifiedTime)`);
-  if(!res.ok)throw new Error(`Google Drive respondió ${res.status}.`);
+  if(!res.ok)throw new Error(`Google Drive respondió ${res.status} al buscar el respaldo privado.`);
   const data=await res.json();
   return (data.files||[])[0]||null;
+}
+async function findOrCreateDriveFolder(){
+  if(googleCfg.driveFolderId){
+    const check=await googleFetch(`https://www.googleapis.com/drive/v3/files/${googleCfg.driveFolderId}?fields=id,name,mimeType,trashed,webViewLink`);
+    if(check.ok){const f=await check.json();if(!f.trashed&&f.mimeType==='application/vnd.google-apps.folder')return f;}
+    googleCfg.driveFolderId='';
+  }
+  const q=encodeURIComponent("name='Internet Powerful' and mimeType='application/vnd.google-apps.folder' and trashed=false");
+  const res=await googleFetch(`https://www.googleapis.com/drive/v3/files?q=${q}&spaces=drive&pageSize=100&fields=files(id,name,mimeType,webViewLink)`);
+  if(!res.ok)throw new Error(`No se pudo buscar la carpeta Internet Powerful (${res.status}).`);
+  const data=await res.json();
+  let folder=(data.files||[])[0]||null;
+  if(!folder){
+    const create=await googleFetch('https://www.googleapis.com/drive/v3/files?fields=id,name,mimeType,webViewLink',{
+      method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({name:'Internet Powerful',mimeType:'application/vnd.google-apps.folder'})
+    });
+    if(!create.ok)throw new Error(`No se pudo crear la carpeta Internet Powerful (${create.status}).`);
+    folder=await create.json();
+  }
+  googleCfg.driveFolderId=folder.id;saveGoogleCfg();return folder;
+}
+async function findNormalDriveBackup(folderId){
+  const q=encodeURIComponent(`name='${GOOGLE_FILE_NAME}' and '${folderId}' in parents and trashed=false`);
+  const res=await googleFetch(`https://www.googleapis.com/drive/v3/files?spaces=drive&q=${q}&pageSize=20&fields=files(id,name,modifiedTime,webViewLink,parents)`);
+  if(!res.ok)throw new Error(`No se pudo buscar la copia visible (${res.status}).`);
+  const data=await res.json();
+  return (data.files||[])[0]||null;
+}
+async function uploadBackupFile(endpoint,method,metadata,payload){
+  const boundary='-------InternetPowerfulBoundary'+Date.now()+'_'+Math.random().toString(36).slice(2);
+  const body=[
+    `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify(metadata)}\r\n`,
+    `--${boundary}\r\nContent-Type: application/json\r\n\r\n${payload}\r\n`,
+    `--${boundary}--`
+  ].join('');
+  const res=await googleFetch(endpoint,{
+    method,headers:{'Content-Type':`multipart/related; boundary=${boundary}`},body
+  });
+  if(!res.ok)throw new Error(`No se pudo guardar una copia en Google Drive (${res.status}).`);
+  return await res.json();
 }
 async function uploadGoogleBackup(silent=false){
   if(googleBusy)return;
@@ -952,33 +994,44 @@ async function uploadGoogleBackup(silent=false){
   googleBusy=true;
   try{
     await initGoogleClient();
-    setGoogleStatus('⏳ Guardando respaldo...','google-warn');
+    setGoogleStatus('⏳ Guardando las dos copias...','google-warn');
     const payload=JSON.stringify(await backupPayload());
-    const existing=await findGoogleBackup();
-    const metadata={name:GOOGLE_FILE_NAME,mimeType:'application/json'};
-    if(!existing)metadata.parents=['appDataFolder'];
-    const boundary='-------InternetPowerfulBoundary'+Date.now();
-    const body=[
-      `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify(metadata)}\r\n`,
-      `--${boundary}\r\nContent-Type: application/json\r\n\r\n${payload}\r\n`,
-      `--${boundary}--`
-    ].join('');
-    const endpoint=existing
-      ? `https://www.googleapis.com/upload/drive/v3/files/${existing.id}?uploadType=multipart&fields=id,modifiedTime`
+
+    // Copia privada existente: se conserva en appDataFolder sin cambiar su funcionamiento.
+    const privateExisting=await findGoogleBackup();
+    const privateMeta={name:GOOGLE_FILE_NAME,mimeType:'application/json'};
+    if(!privateExisting)privateMeta.parents=['appDataFolder'];
+    const privateEndpoint=privateExisting
+      ? `https://www.googleapis.com/upload/drive/v3/files/${privateExisting.id}?uploadType=multipart&fields=id,modifiedTime`
       : 'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,modifiedTime';
-    const res=await googleFetch(endpoint,{
-      method:existing?'PATCH':'POST',
-      headers:{'Content-Type':`multipart/related; boundary=${boundary}`},
-      body
-    });
-    if(!res.ok)throw new Error(`No se pudo guardar la copia (${res.status}).`);
-    const data=await res.json();
-    googleCfg.fileId=data.id||existing?.id||'';
+    const privateResult=await uploadBackupFile(privateEndpoint,privateExisting?'PATCH':'POST',privateMeta,payload);
+    googleCfg.fileId=privateResult.id||privateExisting?.id||'';
+
+    // Copia normal visible en Mi unidad: carpeta + un único archivo sobrescrito en cada guardado.
+    const folder=await findOrCreateDriveFolder();
+    const normalExisting=await findNormalDriveBackup(folder.id);
+    const normalMeta={name:GOOGLE_FILE_NAME,mimeType:'application/json'};
+    if(!normalExisting)normalMeta.parents=[folder.id];
+    const normalEndpoint=normalExisting
+      ? `https://www.googleapis.com/upload/drive/v3/files/${normalExisting.id}?uploadType=multipart&fields=id,modifiedTime,webViewLink,parents`
+      : 'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,modifiedTime,webViewLink,parents';
+    const normalResult=await uploadBackupFile(normalEndpoint,normalExisting?'PATCH':'POST',normalMeta,payload);
+    googleCfg.driveFileId=normalResult.id||normalExisting?.id||'';
+
+    // Confirmar que el archivo quedó en la carpeta esperada y es visible en Drive.
+    const verify=await googleFetch(`https://www.googleapis.com/drive/v3/files/${googleCfg.driveFileId}?fields=id,name,mimeType,parents,modifiedTime,webViewLink,trashed`);
+    if(!verify.ok)throw new Error('Se guardó la copia, pero no se pudo verificar su ubicación en Mi unidad.');
+    const verified=await verify.json();
+    if(verified.trashed||verified.name!==GOOGLE_FILE_NAME||!(verified.parents||[]).includes(folder.id))
+      throw new Error('La copia existe, pero Google Drive no confirmó que esté dentro de Internet Powerful.');
+
     googleCfg.lastBackup=new Date().toISOString();
     saveGoogleCfg();
-    setGoogleStatus('🟢 Respaldo guardado en Google Drive','google-ok');
+    setGoogleStatus('🟢 Copias privada y visible actualizadas','google-ok');
+    const last=$('googleBackupLast');
+    if(last)last.innerHTML=`Último respaldo: ${new Date(googleCfg.lastBackup).toLocaleString('es-MX')} · <a href="https://drive.google.com/drive/folders/${encodeURIComponent(folder.id)}" target="_blank" rel="noopener">Abrir carpeta Internet Powerful</a>`;
   }catch(err){
-    setGoogleStatus('🟠 No se pudo actualizar el respaldo','google-warn');
+    setGoogleStatus('🟠 No se pudieron actualizar ambas copias','google-warn');
     if(!silent)alert(`Google Drive: ${err.message||err}`);
     else console.warn(err);
   }finally{googleBusy=false}
